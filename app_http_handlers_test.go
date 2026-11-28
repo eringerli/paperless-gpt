@@ -47,6 +47,7 @@ func setupTestRouter(t *testing.T) *gin.Engine {
 		"ocr_prompt.tmpl",
 		"ocr_whole_document_prompt.tmpl",
 		"adhoc-analysis_prompt.tmpl",
+		"metadata_prompt.tmpl",
 	}
 	for _, file := range promptFiles {
 		require.NoError(
