@@ -215,6 +215,7 @@ const RunOptionsPanel: React.FC<RunOptionsPanelProps> = ({
               <option value="image">Image per page</option>
               <option value="pdf">PDF per page</option>
               <option value="whole_pdf">Whole PDF at once</option>
+              <option value="image_whole_document">All pages in one request</option>
             </select>
             <span className="mt-1 block text-xs text-faint">
               How pages reach the model
