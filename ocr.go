@@ -15,6 +15,7 @@ import (
 	"github.com/gardar/ocrchestra/pkg/hocr"
 	"github.com/gardar/ocrchestra/pkg/pdfocr"
 	"github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v3"
 )
 
 // ocrSupportsPromptOverride reports whether the configured provider honors a
@@ -23,6 +24,31 @@ import (
 func (app *App) ocrSupportsPromptOverride() bool {
 	_, ok := app.ocrProvider.(*ocr.LLMProvider)
 	return ok
+}
+
+// parseFrontmatter splits a YAML-frontmatter document into its frontmatter
+// block and the body that follows. ok is true only when the document starts
+// with a "---" line on its own and a closing "---" line is present; otherwise
+// the raw input is returned unchanged with ok=false.
+func parseFrontmatter(raw string) (frontmatter, body string, ok bool) {
+	s := strings.TrimPrefix(raw, "\ufeff")
+	lines := strings.Split(s, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return "", raw, false
+	}
+	closeIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", raw, false
+	}
+	frontmatter = strings.Join(lines[1:closeIdx], "\n")
+	body = strings.Join(lines[closeIdx+1:], "\n")
+	return frontmatter, body, true
 }
 
 // replaceAfterUploadError signals that the searchable PDF was uploaded
@@ -45,6 +71,7 @@ type ProcessedDocument struct {
 	ReplacedOriginal bool   // true when the original document was successfully deleted and replaced
 	PDFAction        string // "none", "attached", "versioned", "replaced", "skipped", "failed" — what happened to the searchable PDF
 	PDFDetail        string // human-readable reason for "skipped"/"failed"
+	MetadataJSON     string // JSON frontmatter from combined OCR+metadata mode (text + metadata); empty in other modes
 }
 
 // HOCRCapable defines an interface for OCR providers that can generate hOCR
@@ -107,8 +134,8 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	processMode := options.ProcessMode
 	if processMode == "" {
 		processMode = app.ocrProcessMode
-	} else if processMode != "image" && processMode != "pdf" && processMode != "whole_pdf" && processMode != "image_whole_document" {
-		return nil, fmt.Errorf("invalid ProcessMode: %s, must be one of: image, pdf, whole_pdf, image_whole_document", processMode)
+	} else if processMode != "image" && processMode != "pdf" && processMode != "whole_pdf" && processMode != "image_whole_document" && processMode != "image_whole_document_metadata" {
+		return nil, fmt.Errorf("invalid ProcessMode: %s, must be one of: image, pdf, whole_pdf, image_whole_document, image_whole_document_metadata", processMode)
 	}
 
 	// Skip OCR if PDF already has OCR
@@ -178,6 +205,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	pageLimit := options.LimitPages
 
 	var ocrTexts []string
+	var metadataJSON string
 	var imageDataList [][]byte
 	var originalPDFData []byte
 	var totalPdfPages int
@@ -248,8 +276,18 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 		if jobID != "" {
 			jobStore.updatePagesDone(jobID, totalPdfPages)
 		}
-	} else if processMode == "image_whole_document" {
+	} else if processMode == "image_whole_document" || processMode == "image_whole_document_metadata" {
 		// Render every page exactly like image mode, then send all images in one request.
+		// The combined mode swaps in the OCR+metadata prompt (YAML frontmatter output).
+		if processMode == "image_whole_document_metadata" {
+			mdPrompt, perr := renderOCRMetadataPrompt()
+			if perr != nil {
+				return nil, fmt.Errorf("failed to render OCR+metadata prompt: %w", perr)
+			}
+			if llmProv, ok := provider.(*ocr.LLMProvider); ok {
+				provider = llmProv.WithPrompt(mdPrompt)
+			}
+		}
 		var imgPageCount int
 		imagePaths, imgPageCount, err = app.Client.DownloadDocumentAsImages(ctx, documentID, pageLimit)
 		defer func() {
@@ -304,9 +342,22 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 			return nil, fmt.Errorf("error performing whole-document OCR for document %d: nil result", documentID)
 		}
 
-		docLogger.WithField("content_length", len(result.Text)).Debug("OCR completed for full document")
+		ocrText := result.Text
+		if processMode == "image_whole_document_metadata" {
+			// The combined prompt returns a Markdown document with YAML frontmatter
+			// (metadata) followed by the transcription. Keep the full document as the
+			// OCR text ("OCR with frontmatter"); extract the frontmatter block for
+			// structured downstream access when it is valid YAML.
+			if fm, body, ok := parseFrontmatter(result.Text); ok && strings.TrimSpace(body) != "" {
+				var meta map[string]any
+				if yaml.Unmarshal([]byte(fm), &meta) == nil {
+					metadataJSON = fm
+				}
+			}
+		}
+		docLogger.WithField("content_length", len(ocrText)).Debug("OCR completed for full document")
 
-		ocrTexts = append(ocrTexts, result.Text)
+		ocrTexts = append(ocrTexts, ocrText)
 
 		var genInfoJSON string
 		if result.GenerationInfo != nil {
@@ -512,9 +563,10 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 
 	// Create ProcessedDocument to hold all the results
 	processedDoc := &ProcessedDocument{
-		ID:        documentID,
-		Text:      fullText,
-		PDFAction: "none",
+		ID:           documentID,
+		Text:         fullText,
+		PDFAction:    "none",
+		MetadataJSON: metadataJSON,
 	}
 
 	if options.UploadPDF && !hasHOCR {

@@ -35,6 +35,22 @@ func renderOCRPrompt(existingContent string) (string, error) {
 	return buf.String(), nil
 }
 
+// renderOCRMetadataPrompt renders the combined OCR+metadata template (single
+// request, JSON frontmatter output). Image-based, so no Content is injected.
+func renderOCRMetadataPrompt() (string, error) {
+	templateMutex.RLock()
+	defer templateMutex.RUnlock()
+
+	var buf bytes.Buffer
+	err := ocrMetadataTemplate.Execute(&buf, map[string]interface{}{
+		"Language": getLikelyLanguage(),
+	})
+	if err != nil {
+		return "", fmt.Errorf("error executing OCR+metadata template: %w", err)
+	}
+	return buf.String(), nil
+}
+
 // renderOCRPromptOverride renders a run-scoped prompt template (Prompt
 // Override) with the same data the saved template gets. The override never
 // touches the saved template.

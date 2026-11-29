@@ -3,7 +3,7 @@ import { Document } from "../../DocumentProcessor";
 
 export interface OCRRunOptions {
   limit_pages: number;
-  process_mode: "image" | "pdf" | "whole_pdf" | "image_whole_document";
+  process_mode: "image" | "pdf" | "whole_pdf" | "image_whole_document" | "image_whole_document_metadata";
   upload_pdf: boolean;
   replace_original: boolean;
   copy_metadata: boolean;

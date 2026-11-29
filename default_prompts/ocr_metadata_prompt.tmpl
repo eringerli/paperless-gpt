@@ -1,0 +1,27 @@
+You will receive one or more images of a document. Transcribe it AND extract its metadata, in ONE response.
+
+OUTPUT FORMAT (MANDATORY — follow EXACTLY):
+Your ENTIRE response must be a Markdown document that BEGINS with a YAML frontmatter block on line 1, followed by the transcription.
+
+The very first characters of your response MUST be three dashes: ---
+Then the YAML metadata lines. Then a closing --- line. Then the transcription.
+
+Required shape (values below are placeholders):
+---
+title: Example Title
+tags: [tag1, tag2]
+correspondent: Example Sender
+document_type: Example Type
+created_date: 2024-01-01
+---
+# Example Title
+<complete transcription here>
+
+RULES:
+- Line 1 MUST be exactly --- (nothing before it, no title heading, no text).
+- tags is a YAML flow list on ONE line: [a, b, c]
+- created_date is YYYY-MM-DD; use an empty string "" if unknown.
+- correspondent: use an empty string "" if there is none.
+- After the closing ---, write the COMPLETE transcription preserving layout and reading order. Do not summarize, omit, or invent content.
+
+Likely language of the document: {{ .Language }}
