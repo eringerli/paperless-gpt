@@ -118,6 +118,11 @@ https://github.com/user-attachments/assets/bd5d38b9-9309-40b9-93ca-918dfa4f3fd4
     - [Metadata Copying Limitations](#metadata-copying-limitations)
     - [Safety Features](#safety-features)
     - [Usage Recommendations](#usage-recommendations)
+  - [OCR Frontmatter Parser](#ocr-frontmatter-parser)
+    - [Frontmatter structure](#frontmatter-structure)
+    - [Sample prompt](#sample-prompt)
+    - [Parsing](#parsing)
+    - [Metadata set from the frontmatter](#metadata-set-from-the-frontmatter)
   - [Configuration](#configuration)
     - [Environment Variables](#environment-variables)
     - [Using a Different AI Provider](#using-a-different-ai-provider)
@@ -267,7 +272,7 @@ services:
       OLLAMA_HOST: "http://host.docker.internal:11434" # If using Ollama
 
       # OCR Processing Mode
-      OCR_PROCESS_MODE: "image" # Optional, default: image, other options: pdf, whole_pdf
+      OCR_PROCESS_MODE: "image" # Optional, default: image, other options: pdf, whole_pdf, image_whole_document
       PDF_SKIP_EXISTING_OCR: "false" # Optional, skip OCR for PDFs with existing OCR
 
       # Option 2: Google Document AI
@@ -490,17 +495,26 @@ paperless-gpt offers different methods for processing documents, giving you flex
 - **Note**: Processing large PDFs may cause you to hit the API limit of your OCR provider. If you encounter problems with large documents, consider switching to `pdf` mode, which processes pages individually.
 - **Note**: `OCR_LIMIT_PAGES` does **not** apply in this mode — the whole point of `whole_pdf` is to hand the OCR provider the entire document in one shot, so it always processes every page regardless of that setting. Use `pdf` or `image` mode if you need a page cap.
 
+### Whole Document Image Mode
+
+- **How it works**: Renders all pages as images and sends them all in a single LLM request
+- **Best for**: One LLM request per document instead of one per page — reduced API calls on the `llm` vision provider
+- **Configuration**: `OCR_PROCESS_MODE: "image_whole_document"`
+- **Note**: LLM-provider-only. `azure`, `google_docai`, `mistral_ocr` and `docling` do not support this mode.
+- **Note**: `OCR_LIMIT_PAGES` **does** apply — when set (default `5`), only the first N pages are rendered and sent in the single request. Set it to `0` to send every page (true whole-document).
+- **Note**: If the prompt produces a YAML frontmatter block, the [frontmatter parser](#ocr-frontmatter-parser) extracts it as metadata and the body after the closing `---` becomes the transcription. See [OCR Frontmatter Parser](#ocr-frontmatter-parser).
+
 ### Provider Compatibility
 
 Different OCR providers support different processing modes:
 
-| Provider | Image Mode | PDF Mode | Whole PDF Mode |
-|----------|------------|----------|----------------|
-| **LLM-based OCR** (OpenAI/Ollama) | ✅ | ❌ | ❌ |
-| **Azure Document Intelligence** | ✅ | ❌ | ❌ |
-| **Google Document AI** | ✅ | ✅ | ✅ |
-| **Mistral OCR** | ✅ | ✅ | ✅ |
-| **Docling Server** | ✅ | ✅ | ✅ |
+| Provider | Image Mode | PDF Mode | Whole PDF Mode | Whole Document Image Mode |
+|----------|------------|----------|----------------|---------------------------|
+| **LLM-based OCR** (OpenAI/Ollama) | ✅ | ❌ | ❌ | ✅ |
+| **Azure Document Intelligence** | ✅ | ❌ | ❌ | ❌ |
+| **Google Document AI** | ✅ | ✅ | ✅ | ❌ |
+| **Mistral OCR** | ✅ | ✅ | ✅ | ❌ |
+| **Docling Server** | ✅ | ✅ | ✅ | ❌ |
 
 > **Important**: paperless-gpt will validate your configuration at startup and prevent unsupported mode/provider combinations. If you specify an unsupported mode for your provider, the application will fail to start with a clear error message.
 
@@ -655,6 +669,142 @@ For best results with the enhanced OCR features:
 
 5. **Tagging Strategy**: Use the OCR complete tag (`PDF_OCR_COMPLETE_TAG`) to track which documents have already been processed.
 
+## OCR Frontmatter Parser
+
+The frontmatter parser reads a **YAML frontmatter block** from the model's answer in
+`image_whole_document` mode. It splits the answer at the `---` delimiters into the
+frontmatter block (metadata) and the body (transcription), parses the frontmatter into
+structured fields, applies those fields as the document's metadata in Paperless, and uses
+the body as the document's searchable content. Parsing runs in the same single request as
+the transcription: frontmatter and body come out of one LLM call. The parser takes effect
+only when the prompt makes the model produce a frontmatter block (see
+[Sample prompt](#sample-prompt)); prompts that do not produce one are used as-is.
+
+### Frontmatter structure
+
+Frontmatter is optional: the prompt can ask the model to prepend a YAML block. When it
+produces frontmatter, the answer looks like this — a YAML block on top, then the
+transcription:
+
+```yaml
+---
+title: Example Title
+tags: [tag1, tag2]
+correspondent: Example Sender
+document_type: Example Type
+created_date: 2024-01-01
+---
+# Example Title
+<complete transcription here>
+```
+
+The frontmatter fields are:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `title` | string | document title |
+| `tags` | YAML flow list on one line (`[a, b, c]`) | tags to assign |
+| `correspondent` | string, `""` when there is none | correspondent |
+| `document_type` | string | document type |
+| `created_date` | `YYYY-MM-DD`, `""` when unknown | document creation date |
+
+### Parsing
+
+Parsing is conditional: `parseFrontmatter` runs on every answer, and it only produces
+frontmatter when the prompt produced one. When the answer opens with a `---` line and has
+a closing `---` line, `parseFrontmatter` splits it into the frontmatter block and the body:
+
+- Everything between the two `---` lines is the frontmatter; everything after the
+  closing `---` is the body, and the body is the document content. The frontmatter
+  is stripped from the OCR text, so the frontmatter never reaches the document's
+  searchable text.
+- If the answer does not open with `---` (or the closing `---` is missing), parsing
+  reports `ok=false` and the raw answer is used unchanged — no frontmatter is
+  extracted, so the transcription is preserved intact.
+
+### Metadata set from the frontmatter
+
+Only when parsing produced frontmatter does `parseFrontmatterMetadata` unmarshal it into
+the structured fields `title`, `tags`, `correspondent`, `document_type` and
+`created_date`. `applyFrontmatterMetadata` applies these fields to the **document's
+metadata in Paperless** — title, correspondent, document type, created date, and tags —
+in place of the per-field metadata generators (which do not run in this path). The body
+after the closing `---` is the document's content (searchable OCR text).
+When no frontmatter was produced, nothing here runs: the document's metadata
+is left untouched and the transcription is the raw answer. The rule set when frontmatter
+is present:
+
+- Non-empty frontmatter values override the corresponding suggestion field.
+- Empty fields leave the document's existing value in place — so an omitted
+  `correspondent` or `created_date` does not clear what is already set.
+- If the frontmatter is empty or not valid YAML, parsing returns nothing and the
+  document's metadata is left unchanged.
+- `created_date` is normalized to `YYYY-MM-DD` before it is applied.
+
+> [!NOTE]
+> The frontmatter path uses the same single request as `image_whole_document`, so it is
+> LLM-provider-only and `OCR_LIMIT_PAGES` applies exactly as there. See
+> [Whole Document Image Mode](#whole-document-image-mode).
+
+### Sample prompt
+
+The base whole-document prompt (`default_prompts/ocr_whole_document_prompt.tmpl`)
+transcribes the text. **To get frontmatter into the prompt, add the block below** so the
+model emits a frontmatter block before the transcription; the parser extracts it. It is
+copied from `default_prompts/` to `custom_prompts/` on first run, so the prompt you tune
+in the Settings page (or in `custom_prompts/ocr_whole_document_prompt.tmpl`) is the
+effective one. Add these instructions to the prompt:
+
+```text
+OUTPUT FORMAT (MANDATORY — follow EXACTLY):
+Your ENTIRE response must be a Markdown document that BEGINS with a YAML frontmatter block on line 1, followed by the transcription.
+
+The very first characters of your response MUST be three dashes: ---
+Then the YAML metadata lines. Then a closing --- line. Then the transcription.
+
+Known document types (use one of these, or "" if none fits): {{ .AvailableDocumentTypes | join ", " }}
+Known correspondents (use one of these, or "" if none fits): {{ .AvailableCorrespondents | join ", " }}
+Existing tags: {{ .AvailableTags | join ", " }}
+Today's date: {{ .Today }}
+
+Required shape (values below are placeholders):
+---
+title: Example Title
+tags: [tag1, tag2]
+correspondent: Example Sender
+document_type: Example Type
+created_date: 2024-01-01
+---
+# Example Title
+<complete transcription here>
+
+RULES:
+- Line 1 MUST be exactly --- (nothing before it, no title heading, no text).
+- tags is a YAML flow list on ONE line: [a, b, c]. Prefer existing tags; a new tag is allowed.
+- document_type and correspondent MUST be taken from the known lists above, or "" when nothing fits. Never invent a new one.
+- created_date is YYYY-MM-DD; use the date of the document, never {{ .Today }} unless the document is dated today. Use "" if unknown.
+- After the closing ---, write the COMPLETE transcription preserving layout and reading order. Do not summarize, omit, or invent content.
+```
+
+### Prompt variables
+
+The whole-document prompt — the saved template and the run-scoped Prompt Override alike —
+renders with the live entity lists of the paperless-ngx instance, so the frontmatter can be
+constrained to what actually exists:
+
+| Variable | Value |
+|----------|-------|
+| `{{ .Language }}` | Target language |
+| `{{ .Content }}` | Text already extracted for the document (e.g. by paperless-ngx's basic OCR), truncated to 8,000 characters; empty if there is none |
+| `{{ .AvailableDocumentTypes }}` | Document type names in paperless-ngx |
+| `{{ .AvailableCorrespondents }}` | Correspondent names in paperless-ngx |
+| `{{ .AvailableTags }}` | Tag names in paperless-ngx |
+| `{{ .Today }}` | Today's date as `YYYY-MM-DD` |
+
+The entity lists are fetched per document. If a fetch fails, that variable is unset, so a
+template must guard it (`{{ if .AvailableCorrespondents }}...{{ end }}`) — the OCR run
+itself continues.
+
 ## Configuration
 
 ### Environment Variables
@@ -699,7 +849,7 @@ For best results with the enhanced OCR features:
 | `SUGGESTION_WORKERS`                | Number of async manual suggestion workers. Keep this at `1` for slow or local LLM backends to avoid concurrent generation overload.                                                           | No       | 1                          |
 | `SUGGESTION_JOB_TIMEOUT_SECONDS`    | Optional timeout for async manual suggestion jobs. Leave unset to disable; set a bounded value for slow local inference when jobs must not run forever.                                      | No       |                            |
 | `OCR_PROVIDER`                      | OCR provider to use (`llm`, `azure`, `google_docai`, `docling`, or `mistral_ocr`).                                                                                                             | No       | llm                        |
-| `OCR_PROCESS_MODE`                  | Method for processing documents: `image` (convert to images first), `pdf` (process PDF pages directly), or `whole_pdf` (entire PDF at once).                                                  | No       | image                      |
+| `OCR_PROCESS_MODE`                  | Method for processing documents: `image` (convert to images first), `pdf` (process PDF pages directly), `whole_pdf` (entire PDF at once), or `image_whole_document` (all page images in one LLM request; LLM provider only). If the prompt produces a YAML frontmatter block, the [OCR Frontmatter Parser](#ocr-frontmatter-parser) applies it as metadata.                                                  | No       | image                      |
 | `VISION_LLM_PROVIDER`               | AI backend for LLM OCR (`openai`, `ollama`, `mistral`, or `anthropic`). Required if OCR_PROVIDER is `llm`.                                                                                    | Cond.    |                            |
 | `VISION_LLM_MODEL`                  | Model name for LLM OCR (e.g. `minicpm-v`). Required if OCR_PROVIDER is `llm`.                                                                                                                 | Cond.    |                            |
 | `VISION_LLM_REQUESTS_PER_MINUTE`    | Maximum requests per minute for the Vision LLM. Useful for managing API costs or local LLM load.                                                                                              | No       | 120                        |

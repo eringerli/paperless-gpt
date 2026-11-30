@@ -15,6 +15,7 @@ import (
 	"github.com/gardar/ocrchestra/pkg/hocr"
 	"github.com/gardar/ocrchestra/pkg/pdfocr"
 	"github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v3"
 )
 
 // ocrSupportsPromptOverride reports whether the configured provider honors a
@@ -23,6 +24,138 @@ import (
 func (app *App) ocrSupportsPromptOverride() bool {
 	_, ok := app.ocrProvider.(*ocr.LLMProvider)
 	return ok
+}
+
+// parseFrontmatter splits a YAML-frontmatter document into its frontmatter
+// block and the body that follows. ok is true only when the document starts
+// with a "---" line on its own and a closing "---" line is present; otherwise
+// the raw input is returned unchanged with ok=false.
+func parseFrontmatter(raw string) (frontmatter, body string, ok bool) {
+	s := strings.TrimPrefix(raw, "\ufeff")
+	lines := strings.Split(s, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return "", raw, false
+	}
+	closeIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", raw, false
+	}
+	frontmatter = strings.Join(lines[1:closeIdx], "\n")
+	body = strings.Join(lines[closeIdx+1:], "\n")
+	return frontmatter, body, true
+}
+
+// FrontmatterMetadata holds the document metadata fields parsed from a YAML
+// frontmatter block. Zero values mean "field not set by the frontmatter" — the
+// existing document value is preserved in that case.
+type FrontmatterMetadata struct {
+	Title         string
+	Tags          []string
+	Correspondent string
+	DocumentType  string
+	CreatedDate   string // normalized to YYYY-MM-DD, empty when unset/unparseable
+}
+
+// IsZero reports whether the frontmatter produced no usable field at all.
+func (m FrontmatterMetadata) IsZero() bool {
+	return m.Title == "" && len(m.Tags) == 0 && m.Correspondent == "" && m.DocumentType == "" && m.CreatedDate == ""
+}
+
+// applyFrontmatterMetadata applies parsed frontmatter fields to a document
+// suggestion. A non-empty frontmatter value overrides the field; an empty field
+// is left untouched so the existing document value is preserved. Tags are
+// appended (KeepOriginalTags), and created_date is already normalized to
+// YYYY-MM-DD. Nothing happens when the frontmatter produced no fields.
+func applyFrontmatterMetadata(md FrontmatterMetadata, suggestion *DocumentSuggestion) {
+	if md.IsZero() {
+		return
+	}
+	if md.Title != "" {
+		suggestion.SuggestedTitle = md.Title
+	}
+	if md.Correspondent != "" {
+		suggestion.SuggestedCorrespondent = md.Correspondent
+	}
+	if md.DocumentType != "" {
+		suggestion.SuggestedDocumentType = md.DocumentType
+	}
+	if md.CreatedDate != "" {
+		suggestion.SuggestedCreatedDate = md.CreatedDate
+	}
+	if len(md.Tags) > 0 {
+		suggestion.SuggestedTags = append(suggestion.SuggestedTags, md.Tags...)
+		suggestion.KeepOriginalTags = true
+	}
+}
+
+// parseFrontmatterMetadata unmarshals a YAML frontmatter block into structured
+// fields. It returns ok=false for empty or invalid YAML. tags are accepted as a
+// YAML list and as a comma-separated string; created_date is normalized to
+// YYYY-MM-DD (accepting DD.MM.YYYY), empty when it cannot be parsed.
+func parseFrontmatterMetadata(fm string) (FrontmatterMetadata, bool) {
+	if strings.TrimSpace(fm) == "" {
+		return FrontmatterMetadata{}, false
+	}
+	var m map[string]any
+	if yaml.Unmarshal([]byte(fm), &m) != nil {
+		return FrontmatterMetadata{}, false
+	}
+	strField := func(key string) string {
+		if v, ok := m[key]; ok {
+			if s, isStr := v.(string); isStr {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+	var tags []string
+	if v, ok := m["tags"]; ok {
+		switch t := v.(type) {
+		case []any:
+			for _, item := range t {
+				if s, isStr := item.(string); isStr && strings.TrimSpace(s) != "" {
+					tags = append(tags, strings.TrimSpace(s))
+				}
+			}
+		case string:
+			for _, part := range strings.Split(t, ",") {
+				if s := strings.TrimSpace(part); s != "" {
+					tags = append(tags, s)
+				}
+			}
+		}
+	}
+	createdDate := normalizeFrontmatterDate(strField("created_date"))
+	meta := FrontmatterMetadata{
+		Title:         strField("title"),
+		Tags:          tags,
+		Correspondent: strField("correspondent"),
+		DocumentType:  strField("document_type"),
+		CreatedDate:   createdDate,
+	}
+	return meta, true
+}
+
+// normalizeFrontmatterDate converts a frontmatter date to YYYY-MM-DD. It
+// accepts ISO dates (2004-3-15 → 2004-03-15) and DD.MM.YYYY (Swiss format);
+// anything else yields "" so that an unparseable date does not overwrite the
+// document.
+func normalizeFrontmatterDate(s string) string {
+	if s == "" {
+		return ""
+	}
+	for _, layout := range []string{"2006-01-02", "2006-1-2", "2006-01-2", "2006-1-02", "02.01.2006", "2.1.2006", "02.01.2006"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Format("2006-01-02")
+		}
+	}
+	return ""
 }
 
 // replaceAfterUploadError signals that the searchable PDF was uploaded
@@ -42,9 +175,10 @@ type ProcessedDocument struct {
 	HOCRStruct       *hocr.HOCR
 	HOCR             string
 	PDFData          []byte
-	ReplacedOriginal bool   // true when the original document was successfully deleted and replaced
-	PDFAction        string // "none", "attached", "versioned", "replaced", "skipped", "failed" — what happened to the searchable PDF
-	PDFDetail        string // human-readable reason for "skipped"/"failed"
+	ReplacedOriginal bool                // true when the original document was successfully deleted and replaced
+	PDFAction        string              // "none", "attached", "versioned", "replaced", "skipped", "failed" — what happened to the searchable PDF
+	PDFDetail        string              // human-readable reason for "skipped"/"failed"
+	Metadata         FrontmatterMetadata // metadata parsed from an optional YAML frontmatter block; zero value when the prompt produced none
 }
 
 // HOCRCapable defines an interface for OCR providers that can generate hOCR
@@ -84,21 +218,35 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	provider := app.ocrProvider
 	var ocrPrompt string
 	var err error
-	if options.PromptOverride != "" {
-		ocrPrompt, err = renderOCRPromptOverride(options.PromptOverride, options.ExistingContent)
-		if err != nil {
-			// An override the user explicitly typed must not silently fall back.
-			return nil, fmt.Errorf("prompt override failed to render: %w", err)
+	if options.ProcessMode == "image_whole_document" {
+		// Whole-document mode gets the live paperless-ngx entity lists so a
+		// frontmatter prompt can constrain metadata suggestions to existing
+		// correspondents/document types/tags.
+		if options.PromptOverride != "" {
+			ocrPrompt, err = renderOCRWholeDocumentPromptOverride(ctx, app, options.PromptOverride, options.ExistingContent)
+			if err != nil {
+				// An override the user explicitly typed must not silently fall back.
+				return nil, fmt.Errorf("prompt override failed to render: %w", err)
+			}
+		} else {
+			ocrPrompt, err = renderOCRWholeDocumentPrompt(ctx, app, options.ExistingContent)
+			if err != nil {
+				docLogger.WithError(err).Warn("Failed to render per-document OCR prompt, using provider default")
+				ocrPrompt = ""
+			}
 		}
 	} else {
-		if options.ProcessMode == "image_whole_document" {
-			ocrPrompt, err = renderOCRWholeDocumentPrompt(options.ExistingContent)
+		if options.PromptOverride != "" {
+			ocrPrompt, err = renderOCRPromptOverride(options.PromptOverride, options.ExistingContent)
+			if err != nil {
+				return nil, fmt.Errorf("prompt override failed to render: %w", err)
+			}
 		} else {
 			ocrPrompt, err = renderOCRPrompt(options.ExistingContent)
-		}
-		if err != nil {
-			docLogger.WithError(err).Warn("Failed to render per-document OCR prompt, using provider default")
-			ocrPrompt = ""
+			if err != nil {
+				docLogger.WithError(err).Warn("Failed to render per-document OCR prompt, using provider default")
+				ocrPrompt = ""
+			}
 		}
 	}
 	if ocrPrompt != "" {
@@ -182,6 +330,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	pageLimit := options.LimitPages
 
 	var ocrTexts []string
+	var metadata FrontmatterMetadata
 	var imageDataList [][]byte
 	var originalPDFData []byte
 	var totalPdfPages int
@@ -308,9 +457,19 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 			return nil, fmt.Errorf("error performing whole-document OCR for document %d: nil result", documentID)
 		}
 
-		docLogger.WithField("content_length", len(result.Text)).Debug("OCR completed for full document")
+		ocrText := result.Text
+		// If the prompt produced a YAML frontmatter block, parse it: the frontmatter
+		// becomes the document's metadata and the body after the closing --- is the
+		// transcription. If the answer has no frontmatter, it is used as-is.
+		if fm, body, ok := parseFrontmatter(result.Text); ok && strings.TrimSpace(body) != "" {
+			if md, ok := parseFrontmatterMetadata(fm); ok {
+				metadata = md
+				ocrText = body
+			}
+		}
+		docLogger.WithField("content_length", len(ocrText)).Debug("OCR completed for full document")
 
-		ocrTexts = append(ocrTexts, result.Text)
+		ocrTexts = append(ocrTexts, ocrText)
 
 		var genInfoJSON string
 		if result.GenerationInfo != nil {
@@ -519,6 +678,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 		ID:        documentID,
 		Text:      fullText,
 		PDFAction: "none",
+		Metadata:  metadata,
 	}
 
 	if options.UploadPDF && !hasHOCR {
