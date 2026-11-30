@@ -481,6 +481,10 @@ func (app *App) runWorkflowDocumentOCR(ctx context.Context, document Document, w
 		suggestion.KeepOriginalTags = true
 	}
 
+	// If the prompt produced a YAML frontmatter, its fields are applied to the
+	// document. No second metadata LLM call runs.
+	applyFrontmatterMetadata(processedDoc.Metadata, &suggestion)
+
 	if err := app.Client.UpdateDocuments(ctx, []DocumentSuggestion{suggestion}, app.Database, false); err != nil {
 		var partial *PartialUpdateError
 		if errors.As(err, &partial) {
@@ -668,6 +672,10 @@ func (app *App) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 			documentSuggestion.KeepOriginalTags = true
 			docLogger.Infof("Adding OCR complete tag '%s'", app.pdfOCRCompleteTag)
 		}
+
+		// If the prompt produced a YAML frontmatter, its fields are applied to the
+		// document. No second metadata LLM call runs.
+		applyFrontmatterMetadata(processedDoc.Metadata, &documentSuggestion)
 
 		// Skip updating the original document if it was actually replaced (deleted) during OCR.
 		// The replacement document will be processed as a new document on the next cycle.
